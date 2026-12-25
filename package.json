@@ -1,0 +1,9 @@
+{
+  "name": "coagent-repo",
+  "private": true,
+  "scripts": {
+    "server": "cargo run --bin coagent-server",
+    "demo": "pnpm --filter coagent-demo dev",
+    "agents": "node demo/agents.mjs"
+  }
+}
