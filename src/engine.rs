@@ -1,7 +1,8 @@
 //! Transport-agnostic [`CoordinationEngine`] orchestrating rooms, leases,
 //! CRDT/BYO-state CAS writes, human priority, shadow overlays, and live agent streams.
 
-use crate::room::{now_ms, RoomState};
+use crate::room::{now_ms, DurableRoom, RoomState};
+use crate::store::{KvContextAdapter, KvStore};
 use crate::adapters::{
     AdapterError, AllowAllAuthAdapter, AuthAdapter, ContextAdapter, ContextEvent,
     NoopContextAdapter, StateAdapter,
@@ -52,6 +53,7 @@ pub struct CoordinationEngine<
     pub context: Arc<C>,
     pub auth: Arc<A>,
     rooms: Arc<RwLock<HashMap<RoomId, RoomState>>>,
+    kv: Option<Arc<dyn KvStore>>,
 }
 
 impl CoordinationEngine<CrdtStateAdapter, NoopContextAdapter, AllowAllAuthAdapter> {
@@ -65,6 +67,19 @@ impl CoordinationEngine<CrdtStateAdapter, NoopContextAdapter, AllowAllAuthAdapte
     }
 }
 
+impl CoordinationEngine<CrdtStateAdapter, KvContextAdapter, AllowAllAuthAdapter> {
+    /// Fully durable engine: document, coordination state and context memory all live in `kv`
+    /// (a [`FileKv`](crate::store::FileKv), [`RedisKv`](crate::store::RedisKv), or your own).
+    pub fn with_store(kv: Arc<dyn KvStore>) -> Self {
+        Self::new(
+            Arc::new(CrdtStateAdapter::with_store(kv.clone())),
+            Arc::new(KvContextAdapter::new(kv.clone())),
+            Arc::new(AllowAllAuthAdapter),
+        )
+        .with_kv(kv)
+    }
+}
+
 impl<S: StateAdapter, C: ContextAdapter, A: AuthAdapter> CoordinationEngine<S, C, A> {
     pub fn new(state: Arc<S>, context: Arc<C>, auth: Arc<A>) -> Self {
         Self {
@@ -72,6 +87,46 @@ impl<S: StateAdapter, C: ContextAdapter, A: AuthAdapter> CoordinationEngine<S, C
             context,
             auth,
             rooms: Arc::new(RwLock::new(HashMap::new())),
+            kv: None,
+        }
+    }
+
+    /// Persist leases, overlays, streams and the patch log so they survive restarts.
+    pub fn with_kv(mut self, kv: Arc<dyn KvStore>) -> Self {
+        self.kv = Some(kv);
+        self
+    }
+
+    /// Load a room's durable coordination state the first time it is touched.
+    async fn ensure_loaded(&self, room_id: &RoomId) {
+        let Some(kv) = &self.kv else { return };
+        if self.rooms.read().await.contains_key(room_id) {
+            return;
+        }
+        let durable = match kv.get(&format!("room:{room_id}")).await {
+            Ok(Some(raw)) => serde_json::from_str::<DurableRoom>(&raw).ok(),
+            _ => None,
+        };
+        if let Some(d) = durable {
+            self.rooms
+                .write()
+                .await
+                .entry(room_id.clone())
+                .or_insert_with(|| RoomState::from_durable(room_id.clone(), d));
+        }
+    }
+
+    async fn persist_room(&self, room_id: &RoomId) {
+        let Some(kv) = &self.kv else { return };
+        let raw = {
+            let rooms = self.rooms.read().await;
+            let Some(room) = rooms.get(room_id) else { return };
+            serde_json::to_string(&room.to_durable())
+        };
+        if let Ok(raw) = raw {
+            if let Err(e) = kv.set(&format!("room:{room_id}"), raw).await {
+                tracing::warn!("failed to persist room {room_id}: {e}");
+            }
         }
     }
 
@@ -82,7 +137,40 @@ impl<S: StateAdapter, C: ContextAdapter, A: AuthAdapter> CoordinationEngine<S, C
         actor_id: &ActorId,
         msg: ClientMessage,
     ) -> EngineDispatch {
+        self.ensure_loaded(room_id).await;
+        // High-frequency or presence-only messages don't change durable state.
+        let durable = !matches!(
+            msg,
+            ClientMessage::Ping
+                | ClientMessage::JoinRoom { .. }
+                | ClientMessage::UpdateFocus { .. }
+                | ClientMessage::StreamChunk(_)
+                | ClientMessage::RequestSync
+                | ClientMessage::RequestContext { .. }
+        );
+        let out = self.handle_message_inner(room_id, actor_id, msg).await;
+        if durable {
+            self.persist_room(room_id).await;
+        }
+        out
+    }
+
+    async fn handle_message_inner(
+        &self,
+        room_id: &RoomId,
+        actor_id: &ActorId,
+        msg: ClientMessage,
+    ) -> EngineDispatch {
         match msg {
+            ClientMessage::RequestContext { scope, intent } => {
+                let context = self
+                    .context
+                    .get_context(room_id, actor_id, &scope, &intent)
+                    .await
+                    .unwrap_or(None);
+                EngineDispatch::direct(ServerMessage::ContextResult { scope, context })
+            }
+
             ClientMessage::Ping => EngineDispatch::direct(ServerMessage::Pong),
 
             ClientMessage::JoinRoom {
@@ -413,6 +501,16 @@ impl<S: StateAdapter, C: ContextAdapter, A: AuthAdapter> CoordinationEngine<S, C
 
     /// Clean up leases, presence, and active streams when a participant disconnects.
     pub async fn handle_disconnect(
+        &self,
+        room_id: &RoomId,
+        actor_id: &ActorId,
+    ) -> EngineDispatch {
+        let out = self.handle_disconnect_inner(room_id, actor_id).await;
+        self.persist_room(room_id).await;
+        out
+    }
+
+    async fn handle_disconnect_inner(
         &self,
         room_id: &RoomId,
         actor_id: &ActorId,
@@ -1095,5 +1193,61 @@ mod chaos_tests {
             }
         }
         assert!(paused_hit, "ping-pong loop guardrail should have triggered");
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+    use crate::protocol::*;
+    use crate::store::{FileKv, KvStore};
+    use serde_json::json;
+
+    fn join(id: &str, kind: ActorKind) -> ClientMessage {
+        ClientMessage::JoinRoom {
+            room_id: "r".into(), actor_id: id.into(), name: id.into(), kind,
+            color: None, token: None, max_actions: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn state_leases_overlays_and_context_survive_restart() {
+        let dir = std::env::temp_dir().join(format!("coagent-test-{}", uuid::Uuid::new_v4()));
+        let room: RoomId = "r".into();
+        let (agent, human): (ActorId, ActorId) = ("bot".into(), "ann".into());
+        {
+            let kv: Arc<dyn KvStore> = Arc::new(FileKv::new(&dir).unwrap());
+            let e = CoordinationEngine::with_store(kv);
+            e.handle_message(&room, &agent, join("bot", ActorKind::Agent)).await;
+            e.handle_message(&room, &human, join("ann", ActorKind::Human)).await;
+            e.handle_message(&room, &agent, ClientMessage::ClaimLease {
+                scope: Scope::new("nodes/a"), intent: "edit a".into(), ttl_ms: 120_000 }).await;
+            e.handle_message(&room, &agent, ClientMessage::ProposePatch {
+                patch_id: None, scope: Scope::new("nodes/a"), intent: "set a".into(), base_version: 0,
+                mode: WriteMode::Direct,
+                ops: vec![PatchOp::Set { path: "nodes/a/text".into(), value: json!("hello") }] }).await;
+            // human focuses b, then the agent edit on b is staged as an overlay
+            e.handle_message(&room, &human, ClientMessage::UpdateFocus {
+                scope: Some(Scope::new("nodes/b")), cursor: None, status: None }).await;
+            e.handle_message(&room, &agent, ClientMessage::ProposePatch {
+                patch_id: None, scope: Scope::new("nodes/b"), intent: "set b".into(), base_version: 0,
+                mode: WriteMode::Direct,
+                ops: vec![PatchOp::Set { path: "nodes/b/text".into(), value: json!("x") }] }).await;
+        } // engine dropped == server "crashed"
+
+        let kv: Arc<dyn KvStore> = Arc::new(FileKv::new(&dir).unwrap());
+        let e = CoordinationEngine::with_store(kv);
+        let d = e.handle_message(&room, &human, join("ann", ActorKind::Human)).await;
+        let snap = d.direct.iter().chain(d.broadcast.iter()).find_map(|m| match m {
+            ServerMessage::RoomSnapshot(s) => Some(s.clone()), _ => None }).expect("snapshot");
+        assert_eq!(snap.state["nodes"]["a"]["text"], "hello", "document survived");
+        assert_eq!(snap.leases.len(), 1, "lease survived");
+        assert_eq!(snap.overlays.len(), 1, "pending overlay survived");
+        assert_eq!(snap.recent_patches.len(), 1, "patch log survived");
+        let d = e.handle_message(&room, &human, ClientMessage::RequestContext {
+            scope: Scope::new("nodes/a"), intent: "".into() }).await;
+        assert!(matches!(&d.direct[0], ServerMessage::ContextResult { context: Some(c), .. } if c.contains("set a")),
+            "context memory survived");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

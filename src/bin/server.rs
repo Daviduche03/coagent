@@ -1,5 +1,6 @@
 //! Standalone dev server embedding `coagent-ws` with pre-seeded demo rooms.
 
+use coagent::store::{FileKv, KvStore, RedisKv};
 use coagent::CoordinationEngine;
 use coagent::protocol::PatchOp;
 use serde_json::json;
@@ -17,7 +18,20 @@ async fn main() {
         )
         .init();
 
-    let engine = Arc::new(CoordinationEngine::with_crdt_defaults());
+    // Storage: REDIS_URL -> Redis, otherwise files in COAGENT_DATA_DIR (default ./.coagent-data).
+    // Either way, state survives restarts.
+    let kv: Arc<dyn KvStore> = match std::env::var("REDIS_URL") {
+        Ok(url) => {
+            info!("storage: Redis ({url})");
+            Arc::new(RedisKv::connect(&url).await.expect("cannot connect to Redis"))
+        }
+        Err(_) => {
+            let dir = std::env::var("COAGENT_DATA_DIR").unwrap_or_else(|_| ".coagent-data".into());
+            info!("storage: files in {dir}");
+            Arc::new(FileKv::new(dir).expect("cannot create data dir"))
+        }
+    };
+    let engine = Arc::new(CoordinationEngine::with_store(kv));
 
     // Pre-seed Demo 1: Figma-style Collaborative Canvas
     engine

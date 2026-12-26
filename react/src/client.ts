@@ -124,6 +124,7 @@ type Listener = () => void;
 
 export class CoAgentClient {
   private ws: WebSocket | null = null;
+  private contextWaiters = new Map<string, Array<(c: string | null) => void>>();
   private listeners = new Set<Listener>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
@@ -281,6 +282,17 @@ export class CoAgentClient {
     });
   }
 
+  /** Ask the server's ContextAdapter (memory / RAG) for context relevant to a scope. */
+  requestContext(scope: string, intent = ""): Promise<string | null> {
+    return new Promise((resolve) => {
+      const waiters = this.contextWaiters.get(scope) ?? [];
+      waiters.push(resolve);
+      this.contextWaiters.set(scope, waiters);
+      this.send({ type: "request_context", scope, intent });
+      setTimeout(() => resolve(null), 5000);
+    });
+  }
+
   pushStreamChunk(params: {
     streamId: string;
     seq: number;
@@ -416,6 +428,13 @@ export class CoAgentClient {
         const stream = msg.stream as AgentStream;
         const rest = this.snapshot.streams.filter((s) => s.stream_id !== stream.stream_id);
         this.emit({ streams: [stream, ...rest] });
+        break;
+      }
+      case "context_result": {
+        const scope = msg.scope as string;
+        const waiters = this.contextWaiters.get(scope) ?? [];
+        this.contextWaiters.delete(scope);
+        for (const w of waiters) w((msg.context as string | null) ?? null);
         break;
       }
       case "stream_chunked": {

@@ -14,7 +14,9 @@ function run(o) {
   const chunks = ["Inspecting " + scope + "... ", "Checking contrast & spacing... ", "Drafting: " + o.text + " ", "Proposing patch."];
   let cancelled = false, i = 0;
   a.subscribe(() => { const s = a.getSnapshot().streams.find(s => s.stream_id === streamId); if (s?.status === "cancelled") cancelled = true; });
-  setTimeout(() => {
+  setTimeout(async () => {
+    const ctx = await a.requestContext(scope, o.intent);
+    chunks.unshift(ctx ? "Recalled memory: " + ctx.split("\n")[0] + " " : "No prior context. ");
     a.updateFocus({ scope, cursor: { x: o.x, y: o.y, label: o.intent }, status: "Working" });
     a.claimLease(scope, o.intent, 60000);
     a.startStream({ streamId, scope, intent: o.intent, kind: "tokens" });

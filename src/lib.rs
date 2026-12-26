@@ -5,5 +5,6 @@ pub mod engine;
 pub mod protocol;
 pub mod room;
 pub mod server;
+pub mod store;
 
 pub use engine::CoordinationEngine;

@@ -377,6 +377,12 @@ pub enum ClientMessage {
         stream_id: StreamId,
         reason: String,
     },
+    /// Ask the pluggable ContextAdapter for memory/context relevant to a scope.
+    RequestContext {
+        scope: Scope,
+        #[serde(default)]
+        intent: String,
+    },
     /// Request a full room state sync (useful on reconnect or stale retry).
     RequestSync,
     Ping,
@@ -408,6 +414,10 @@ pub struct RoomSnapshot {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     RoomSnapshot(RoomSnapshot),
+    ContextResult {
+        scope: Scope,
+        context: Option<String>,
+    },
     ParticipantJoined {
         participant: Participant,
     },

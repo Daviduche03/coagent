@@ -24,6 +24,15 @@ pub struct ScopeEditSample {
     pub timestamp_ms: u64,
 }
 
+/// The part of a room that must survive a server restart (presence is per-connection, so it is not saved).
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct DurableRoom {
+    pub leases: Vec<Lease>,
+    pub overlays: Vec<ShadowOverlay>,
+    pub streams: Vec<AgentStream>,
+    pub recent_patches: Vec<CommittedPatch>,
+}
+
 #[derive(Debug)]
 pub struct RoomState {
     pub room_id: RoomId,
@@ -46,6 +55,34 @@ impl RoomState {
             recent_patches: VecDeque::with_capacity(64),
             edit_window: VecDeque::with_capacity(32),
         }
+    }
+
+    pub fn to_durable(&self) -> DurableRoom {
+        DurableRoom {
+            leases: self.leases.values().cloned().collect(),
+            overlays: self.overlays.values().cloned().collect(),
+            streams: self.streams.values().cloned().collect(),
+            recent_patches: self.recent_patches.iter().cloned().collect(),
+        }
+    }
+
+    pub fn from_durable(room_id: RoomId, d: DurableRoom) -> Self {
+        let mut room = Self::new(room_id);
+        room.leases = d.leases.into_iter().map(|l| (l.lease_id.clone(), l)).collect();
+        room.overlays = d.overlays.into_iter().map(|o| (o.overlay_id.clone(), o)).collect();
+        // Streams that were live when the server died can never finish.
+        room.streams = d
+            .streams
+            .into_iter()
+            .map(|mut s| {
+                if s.status == StreamStatus::Streaming {
+                    s.status = StreamStatus::Failed;
+                }
+                (s.stream_id.clone(), s)
+            })
+            .collect();
+        room.recent_patches = d.recent_patches.into();
+        room
     }
 
     /// Remove any leases whose TTL has expired and return the expired leases.

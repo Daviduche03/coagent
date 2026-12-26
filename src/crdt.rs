@@ -7,6 +7,7 @@
 
 use async_trait::async_trait;
 use crate::adapters::{AdapterError, ApplyResult, StateAdapter};
+use crate::store::KvStore;
 use crate::protocol::{ActorId, PatchId, PatchOp, RoomId, Scope, Version};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -268,9 +269,10 @@ fn insert_nested(root: &mut Value, path: &str, value: Value) {
 }
 
 /// Thread-safe, in-memory CRDT [`StateAdapter`] managing multiple rooms.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct CrdtStateAdapter {
     rooms: Arc<RwLock<HashMap<RoomId, CrdtDocument>>>,
+    store: Option<Arc<dyn KvStore>>,
 }
 
 impl CrdtStateAdapter {
@@ -278,10 +280,40 @@ impl CrdtStateAdapter {
         Self::default()
     }
 
+    /// Persist every committed write to `store` and reload rooms from it after a restart.
+    pub fn with_store(store: Arc<dyn KvStore>) -> Self {
+        Self { rooms: Default::default(), store: Some(store) }
+    }
+
+    /// Load a room from the store the first time it is touched.
+    async fn hydrate(&self, room_id: &str) {
+        let Some(store) = &self.store else { return };
+        if self.rooms.read().await.contains_key(room_id) {
+            return;
+        }
+        if let Ok(Some(raw)) = store.get(&format!("doc:{room_id}")).await {
+            if let Ok(doc) = serde_json::from_str::<CrdtDocument>(&raw) {
+                self.rooms.write().await.entry(room_id.to_string()).or_insert(doc);
+            }
+        }
+    }
+
+    async fn persist(&self, room_id: &str, doc: &CrdtDocument) -> Result<(), AdapterError> {
+        if let Some(store) = &self.store {
+            let raw = serde_json::to_string(doc).map_err(|e| AdapterError::Storage(e.to_string()))?;
+            store.set(&format!("doc:{room_id}"), raw).await?;
+        }
+        Ok(())
+    }
+
     /// Seed initial state into a room (handy for demos and tests).
     pub async fn seed_room(&self, room_id: &str, ops: Vec<PatchOp>) {
+        self.hydrate(room_id).await;
         let mut rooms = self.rooms.write().await;
         let doc = rooms.entry(room_id.to_string()).or_default();
+        if doc.room_version > 0 {
+            return; // already has (possibly restored) data, never overwrite
+        }
         let _ = doc.apply_ops(
             &"seed".to_string(),
             &"system".to_string(),
@@ -291,6 +323,9 @@ impl CrdtStateAdapter {
             0,
             &ops,
         );
+        let doc = doc.clone();
+        drop(rooms);
+        let _ = self.persist(room_id, &doc).await;
     }
 
     /// Export a room's CRDT document for syncing to another node/replica.
@@ -310,6 +345,7 @@ impl CrdtStateAdapter {
 #[async_trait]
 impl StateAdapter for CrdtStateAdapter {
     async fn get_room_version(&self, room_id: &RoomId) -> Result<Version, AdapterError> {
+        self.hydrate(room_id).await;
         let rooms = self.rooms.read().await;
         Ok(rooms.get(room_id).map_or(0, |d| d.room_version))
     }
@@ -319,11 +355,13 @@ impl StateAdapter for CrdtStateAdapter {
         room_id: &RoomId,
         scope: &Scope,
     ) -> Result<Version, AdapterError> {
+        self.hydrate(room_id).await;
         let rooms = self.rooms.read().await;
         Ok(rooms.get(room_id).map_or(0, |d| d.scope_version(scope)))
     }
 
     async fn get_snapshot(&self, room_id: &RoomId) -> Result<Value, AdapterError> {
+        self.hydrate(room_id).await;
         let rooms = self.rooms.read().await;
         Ok(rooms
             .get(room_id)
@@ -341,9 +379,10 @@ impl StateAdapter for CrdtStateAdapter {
         clock: u64,
         ops: &[PatchOp],
     ) -> Result<ApplyResult, AdapterError> {
+        self.hydrate(room_id).await;
         let mut rooms = self.rooms.write().await;
         let doc = rooms.entry(room_id.clone()).or_default();
-        doc.apply_ops(
+        let res = doc.apply_ops(
             patch_id,
             actor_id,
             scope,
@@ -351,7 +390,9 @@ impl StateAdapter for CrdtStateAdapter {
             enforce_cas,
             clock,
             ops,
-        )
+        )?;
+        self.persist(room_id, doc).await?;
+        Ok(res)
     }
 
     async fn revert_patch(
@@ -359,11 +400,14 @@ impl StateAdapter for CrdtStateAdapter {
         room_id: &RoomId,
         patch_id: &PatchId,
     ) -> Result<ApplyResult, AdapterError> {
+        self.hydrate(room_id).await;
         let mut rooms = self.rooms.write().await;
         let doc = rooms
             .get_mut(room_id)
             .ok_or_else(|| AdapterError::NotFound(format!("room '{room_id}'")))?;
-        doc.revert(patch_id)
+        let res = doc.revert(patch_id)?;
+        self.persist(room_id, doc).await?;
+        Ok(res)
     }
 }
 
