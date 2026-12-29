@@ -62,6 +62,20 @@ export declare class CoagentEngine {
   disconnect(connId: string): Promise<void>
   health(): CoagentHealth
   /**
+   * Plug in a JS `ContextAdapter` handler (e.g. Supermemory, Mem0, custom RAG).
+   * Each call receives a JSON envelope `{ reqId, kind: "context.onEvent" | "context.getContext", payload }`
+   * and must finish by calling `resolveAdapterCall(reqId, ok, resultOrError)`.
+   */
+  setContextAdapter(handler: (err: Error | null, requestJson: string) => void): Promise<void>
+  /**
+   * Plug in a JS `AuthAdapter` handler for `join_room` verification (JWT, RBAC, etc.).
+   * Each call receives `{ reqId, kind: "auth.verify", payload: { roomId, actorId, kind, token } }`
+   * and must finish by calling `resolveAdapterCall(reqId, ok, errorMessage)`.
+   */
+  setAuthAdapter(handler: (err: Error | null, requestJson: string) => void): Promise<void>
+  /** Complete a pending JS adapter invocation initiated by `setContextAdapter` or `setAuthAdapter`. */
+  resolveAdapterCall(reqId: string, ok: boolean, payload?: string | undefined | null): Promise<void>
+  /**
    * Disconnect every active connection (with the usual per-room cleanup
    * broadcasts), abort all background tasks, and refuse further
    * `connect`/`handleMessage` calls. Idempotent; safe to call more than

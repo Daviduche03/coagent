@@ -6,5 +6,7 @@ pub mod protocol;
 pub mod room;
 pub mod server;
 pub mod store;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 
 pub use engine::CoordinationEngine;

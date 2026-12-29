@@ -232,6 +232,219 @@ impl<S: StateAdapter, C: ContextAdapter, A: AuthAdapter> CoordinationEngine<S, C
         }
     }
 
+    /// Refresh this instance's cached `room.leases` from the shared `leases:{room_id}` key
+    /// so multi-instance conflict checks and snapshots always see leases granted on other instances.
+    async fn sync_shared_leases(&self, room_id: &RoomId, now: u64) {
+        let Some(kv) = &self.kv else { return };
+        let key = format!("leases:{room_id}");
+        if let Ok(Some(raw)) = kv.get(&key).await {
+            if let Ok(mut leases) = serde_json::from_str::<Vec<Lease>>(&raw) {
+                leases.retain(|l| l.expires_at_ms > now);
+                let mut rooms = self.rooms.write().await;
+                let room = rooms
+                    .entry(room_id.clone())
+                    .or_insert_with(|| RoomState::new(room_id.clone()));
+                room.leases = leases
+                    .into_iter()
+                    .map(|l| (l.lease_id.clone(), l))
+                    .collect();
+            }
+        }
+    }
+
+    /// Atomically claim a lease via `KvStore::compare_and_set` on `leases:{room_id}` when a
+    /// shared store is configured (so two instances cannot grant conflicting leases on
+    /// overlapping scopes), or in local memory when running without a store.
+    #[allow(clippy::too_many_arguments)]
+    async fn claim_shared_lease(
+        &self,
+        room_id: &RoomId,
+        actor_id: &ActorId,
+        scope: &Scope,
+        intent: &str,
+        ttl_ms: u64,
+        is_human: bool,
+        now: u64,
+    ) -> Result<(Lease, Vec<Lease>), Lease> {
+        let lease = Lease {
+            lease_id: format!("lease_{}", Uuid::new_v4().simple()),
+            actor_id: actor_id.clone(),
+            scope: scope.clone(),
+            intent: intent.to_string(),
+            expires_at_ms: now + ttl_ms.clamp(1_000, 300_000),
+        };
+
+        let Some(kv) = &self.kv else {
+            let mut rooms = self.rooms.write().await;
+            let room = rooms
+                .entry(room_id.clone())
+                .or_insert_with(|| RoomState::new(room_id.clone()));
+            let expired = room.prune_expired_leases(now);
+            if !is_human {
+                if let Some(conflict) = room.find_conflicting_lease(actor_id, scope) {
+                    return Err(conflict.clone());
+                }
+            }
+            room.leases.insert(lease.lease_id.clone(), lease.clone());
+            return Ok((lease, expired));
+        };
+
+        let key = format!("leases:{room_id}");
+        for _ in 0..16 {
+            let current_raw = kv.get(&key).await.ok().flatten();
+            let mut leases: Vec<Lease> = current_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+
+            let mut expired = Vec::new();
+            let mut active = Vec::with_capacity(leases.len() + 1);
+            for l in leases.drain(..) {
+                if l.expires_at_ms <= now {
+                    expired.push(l);
+                } else {
+                    active.push(l);
+                }
+            }
+
+            if !is_human {
+                if let Some(conflict) = active
+                    .iter()
+                    .find(|l| l.actor_id != *actor_id && l.scope.overlaps(scope))
+                {
+                    let conflict = conflict.clone();
+                    let mut rooms = self.rooms.write().await;
+                    let room = rooms
+                        .entry(room_id.clone())
+                        .or_insert_with(|| RoomState::new(room_id.clone()));
+                    room.leases = active
+                        .into_iter()
+                        .map(|l| (l.lease_id.clone(), l))
+                        .collect();
+                    return Err(conflict);
+                }
+            }
+
+            active.push(lease.clone());
+            active.sort_by(|a, b| a.lease_id.cmp(&b.lease_id));
+            let next_raw = serde_json::to_string(&active).unwrap_or_else(|_| "[]".into());
+            match kv
+                .compare_and_set(&key, current_raw.as_deref(), next_raw)
+                .await
+            {
+                Ok(true) => {
+                    let mut rooms = self.rooms.write().await;
+                    let room = rooms
+                        .entry(room_id.clone())
+                        .or_insert_with(|| RoomState::new(room_id.clone()));
+                    room.leases = active
+                        .into_iter()
+                        .map(|l| (l.lease_id.clone(), l))
+                        .collect();
+                    return Ok((lease, expired));
+                }
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!("shared lease CAS error on {room_id}: {e}");
+                    break;
+                }
+            }
+        }
+
+        // Fallback if CAS repeatedly contended or errored.
+        let mut rooms = self.rooms.write().await;
+        let room = rooms
+            .entry(room_id.clone())
+            .or_insert_with(|| RoomState::new(room_id.clone()));
+        let expired = room.prune_expired_leases(now);
+        if !is_human {
+            if let Some(conflict) = room.find_conflicting_lease(actor_id, scope) {
+                return Err(conflict.clone());
+            }
+        }
+        room.leases.insert(lease.lease_id.clone(), lease.clone());
+        Ok((lease, expired))
+    }
+
+    /// Atomically remove all leases matching `pred` from shared storage and local mirror.
+    async fn release_shared_leases<F>(&self, room_id: &RoomId, mut pred: F) -> Vec<Lease>
+    where
+        F: FnMut(&Lease) -> bool,
+    {
+        let Some(kv) = &self.kv else {
+            let mut rooms = self.rooms.write().await;
+            let mut removed = Vec::new();
+            if let Some(room) = rooms.get_mut(room_id) {
+                let ids: Vec<String> = room
+                    .leases
+                    .values()
+                    .filter(|l| pred(l))
+                    .map(|l| l.lease_id.clone())
+                    .collect();
+                for id in ids {
+                    if let Some(l) = room.leases.remove(&id) {
+                        removed.push(l);
+                    }
+                }
+            }
+            return removed;
+        };
+
+        let key = format!("leases:{room_id}");
+        for _ in 0..16 {
+            let current_raw = kv.get(&key).await.ok().flatten();
+            let leases: Vec<Lease> = current_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+
+            let mut removed = Vec::new();
+            let mut remaining = Vec::with_capacity(leases.len());
+            for l in leases {
+                if pred(&l) {
+                    removed.push(l);
+                } else {
+                    remaining.push(l);
+                }
+            }
+
+            if removed.is_empty() {
+                let mut rooms = self.rooms.write().await;
+                if let Some(room) = rooms.get_mut(room_id) {
+                    room.leases = remaining
+                        .into_iter()
+                        .map(|l| (l.lease_id.clone(), l))
+                        .collect();
+                }
+                return Vec::new();
+            }
+
+            remaining.sort_by(|a, b| a.lease_id.cmp(&b.lease_id));
+            let next_raw = serde_json::to_string(&remaining).unwrap_or_else(|_| "[]".into());
+            match kv
+                .compare_and_set(&key, current_raw.as_deref(), next_raw)
+                .await
+            {
+                Ok(true) => {
+                    let mut rooms = self.rooms.write().await;
+                    if let Some(room) = rooms.get_mut(room_id) {
+                        room.leases = remaining
+                            .into_iter()
+                            .map(|l| (l.lease_id.clone(), l))
+                            .collect();
+                    }
+                    return removed;
+                }
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!("shared lease release CAS error on {room_id}: {e}");
+                    break;
+                }
+            }
+        }
+        Vec::new()
+    }
+
     /// Handle an incoming [`ClientMessage`] for a given `(room_id, actor_id)`.
     pub async fn handle_message(
         &self,
@@ -350,6 +563,7 @@ impl<S: StateAdapter, C: ContextAdapter, A: AuthAdapter> CoordinationEngine<S, C
                     }),
                 };
 
+                self.sync_shared_leases(&req_room, now).await;
                 let snapshot = {
                     let mut rooms = self.rooms.write().await;
                     let room = rooms
@@ -396,6 +610,8 @@ impl<S: StateAdapter, C: ContextAdapter, A: AuthAdapter> CoordinationEngine<S, C
             ClientMessage::LeaveRoom => self.handle_disconnect(room_id, actor_id).await,
 
             ClientMessage::RequestSync => {
+                let now = now_ms();
+                self.sync_shared_leases(room_id, now).await;
                 let (ext_ref, tenant) = match &self.room_registry {
                     Some(reg) => match reg.get(room_id).await {
                         Ok(Some(m)) => (m.external_ref, m.tenant_id),
@@ -407,7 +623,7 @@ impl<S: StateAdapter, C: ContextAdapter, A: AuthAdapter> CoordinationEngine<S, C
                 let room = rooms
                     .entry(room_id.clone())
                     .or_insert_with(|| RoomState::new(room_id.clone()));
-                room.prune_expired_leases(now_ms());
+                room.prune_expired_leases(now);
                 match self
                     .build_snapshot_locked(room_id, room, ext_ref, tenant)
                     .await
@@ -453,54 +669,77 @@ impl<S: StateAdapter, C: ContextAdapter, A: AuthAdapter> CoordinationEngine<S, C
                 ttl_ms,
             } => {
                 let now = now_ms();
-                let mut rooms = self.rooms.write().await;
-                let room = rooms
-                    .entry(room_id.clone())
-                    .or_insert_with(|| RoomState::new(room_id.clone()));
-                let expired = room.prune_expired_leases(now);
+                let (is_human, active_human) = {
+                    let mut rooms = self.rooms.write().await;
+                    let room = rooms
+                        .entry(room_id.clone())
+                        .or_insert_with(|| RoomState::new(room_id.clone()));
+                    let is_human = room
+                        .participants
+                        .get(actor_id)
+                        .is_some_and(|p| p.kind == ActorKind::Human);
+                    let active_human = if !is_human {
+                        room.active_human_on_scope(&scope)
+                            .map(|h| h.actor_id.clone())
+                    } else {
+                        None
+                    };
+                    (is_human, active_human)
+                };
 
                 let mut dispatch = EngineDispatch::default();
-                for e in expired {
-                    dispatch.broadcast.push(ServerMessage::LeaseReleased {
-                        lease_id: e.lease_id,
-                        actor_id: e.actor_id,
-                    });
-                }
-
-                let is_human = room
-                    .participants
-                    .get(actor_id)
-                    .is_some_and(|p| p.kind == ActorKind::Human);
 
                 // Agents cannot claim a scope a human is actively focused on.
-                if !is_human {
-                    if let Some(human) = room.active_human_on_scope(&scope) {
-                        dispatch.direct.push(ServerMessage::LeaseDenied {
-                            scope: scope.clone(),
-                            reason: "human_active_on_scope".into(),
-                            held_by: human.actor_id.clone(),
-                            holder_intent: "Active human editing".into(),
-                        });
+                if let Some(human_id) = active_human {
+                    dispatch.direct.push(ServerMessage::LeaseDenied {
+                        scope: scope.clone(),
+                        reason: "human_active_on_scope".into(),
+                        held_by: human_id,
+                        holder_intent: "Active human editing".into(),
+                    });
+                    self.emit_context(
+                        room_id,
+                        actor_id,
+                        &scope,
+                        "lease_denied",
+                        intent.clone(),
+                        now,
+                    )
+                    .await;
+                    return dispatch;
+                }
+
+                match self
+                    .claim_shared_lease(room_id, actor_id, &scope, &intent, ttl_ms, is_human, now)
+                    .await
+                {
+                    Ok((lease, expired)) => {
+                        for e in expired {
+                            dispatch.broadcast.push(ServerMessage::LeaseReleased {
+                                lease_id: e.lease_id,
+                                actor_id: e.actor_id,
+                            });
+                        }
+                        dispatch
+                            .broadcast
+                            .push(ServerMessage::LeaseGranted { lease });
                         self.emit_context(
                             room_id,
                             actor_id,
                             &scope,
-                            "lease_denied",
+                            "lease_claimed",
                             intent.clone(),
                             now,
                         )
                         .await;
-                        return dispatch;
+                        dispatch
                     }
-                }
-
-                if let Some(conflict) = room.find_conflicting_lease(actor_id, &scope) {
-                    if !is_human {
+                    Err(conflict) => {
                         dispatch.direct.push(ServerMessage::LeaseDenied {
                             scope: scope.clone(),
                             reason: "scope_already_claimed".into(),
-                            held_by: conflict.actor_id.clone(),
-                            holder_intent: conflict.intent.clone(),
+                            held_by: conflict.actor_id,
+                            holder_intent: conflict.intent,
                         });
                         self.emit_context(
                             room_id,
@@ -511,42 +750,20 @@ impl<S: StateAdapter, C: ContextAdapter, A: AuthAdapter> CoordinationEngine<S, C
                             now,
                         )
                         .await;
-                        return dispatch;
+                        dispatch
                     }
                 }
-
-                let lease = Lease {
-                    lease_id: format!("lease_{}", Uuid::new_v4().simple()),
-                    actor_id: actor_id.clone(),
-                    scope: scope.clone(),
-                    intent: intent.clone(),
-                    expires_at_ms: now + ttl_ms.clamp(1_000, 300_000),
-                };
-                room.leases.insert(lease.lease_id.clone(), lease.clone());
-                dispatch
-                    .broadcast
-                    .push(ServerMessage::LeaseGranted { lease });
-                self.emit_context(
-                    room_id,
-                    actor_id,
-                    &scope,
-                    "lease_claimed",
-                    intent.clone(),
-                    now,
-                )
-                .await;
-                dispatch
             }
 
             ClientMessage::ReleaseLease { lease_id } => {
-                let mut rooms = self.rooms.write().await;
-                if let Some(room) = rooms.get_mut(room_id) {
-                    if let Some(lease) = room.leases.remove(&lease_id) {
-                        return EngineDispatch::broadcast(ServerMessage::LeaseReleased {
-                            lease_id: lease.lease_id,
-                            actor_id: lease.actor_id,
-                        });
-                    }
+                let removed = self
+                    .release_shared_leases(room_id, |l| l.lease_id == lease_id)
+                    .await;
+                if let Some(lease) = removed.into_iter().next() {
+                    return EngineDispatch::broadcast(ServerMessage::LeaseReleased {
+                        lease_id: lease.lease_id,
+                        actor_id: lease.actor_id,
+                    });
                 }
                 EngineDispatch::default()
             }
@@ -664,28 +881,27 @@ impl<S: StateAdapter, C: ContextAdapter, A: AuthAdapter> CoordinationEngine<S, C
 
             ClientMessage::StreamEnd(end) => {
                 let mut dispatch = EngineDispatch::default();
-                let mut rooms = self.rooms.write().await;
-                if let Some(room) = rooms.get_mut(room_id) {
-                    let mut scope = None;
-                    if let Some(stream) = room.streams.get_mut(&end.stream_id) {
-                        stream.status = end.status;
-                        scope = Some(stream.scope.clone());
-                    }
-                    // A finished stream releases this actor's leases on its scope.
-                    if let Some(scope) = scope {
-                        let ids: Vec<String> = room
-                            .leases
-                            .values()
-                            .filter(|l| &l.actor_id == actor_id && l.scope == scope)
-                            .map(|l| l.lease_id.clone())
-                            .collect();
-                        for id in ids {
-                            room.leases.remove(&id);
-                            dispatch.broadcast.push(ServerMessage::LeaseReleased {
-                                lease_id: id,
-                                actor_id: actor_id.clone(),
-                            });
-                        }
+                let scope = {
+                    let mut rooms = self.rooms.write().await;
+                    rooms.get_mut(room_id).and_then(|room| {
+                        room.streams.get_mut(&end.stream_id).map(|stream| {
+                            stream.status = end.status;
+                            stream.scope.clone()
+                        })
+                    })
+                };
+                // A finished stream releases this actor's leases on its scope.
+                if let Some(scope) = scope {
+                    let released = self
+                        .release_shared_leases(room_id, |l| {
+                            &l.actor_id == actor_id && l.scope == scope
+                        })
+                        .await;
+                    for lease in released {
+                        dispatch.broadcast.push(ServerMessage::LeaseReleased {
+                            lease_id: lease.lease_id,
+                            actor_id: lease.actor_id,
+                        });
                     }
                 }
                 dispatch.broadcast.push(ServerMessage::StreamEnded {
@@ -724,14 +940,20 @@ impl<S: StateAdapter, C: ContextAdapter, A: AuthAdapter> CoordinationEngine<S, C
         actor_id: &ActorId,
     ) -> EngineDispatch {
         let mut dispatch = EngineDispatch::default();
+        let shared_released = self
+            .release_shared_leases(room_id, |l| &l.actor_id == actor_id)
+            .await;
         let mut rooms = self.rooms.write().await;
         if let Some(room) = rooms.get_mut(room_id) {
-            let (released_leases, ended_streams) = room.cleanup_actor(actor_id);
-            for lease in released_leases {
-                dispatch.broadcast.push(ServerMessage::LeaseReleased {
-                    lease_id: lease.lease_id,
-                    actor_id: lease.actor_id,
-                });
+            let (local_released, ended_streams) = room.cleanup_actor(actor_id);
+            let mut seen_ids = std::collections::HashSet::new();
+            for lease in shared_released.into_iter().chain(local_released) {
+                if seen_ids.insert(lease.lease_id.clone()) {
+                    dispatch.broadcast.push(ServerMessage::LeaseReleased {
+                        lease_id: lease.lease_id,
+                        actor_id: lease.actor_id,
+                    });
+                }
             }
             for stream_id in ended_streams {
                 dispatch.broadcast.push(ServerMessage::StreamEnded {
@@ -788,6 +1010,9 @@ impl<S: StateAdapter, C: ContextAdapter, A: AuthAdapter> CoordinationEngine<S, C
                 },
             ));
         }
+
+        // Pull latest shared leases so an agent on instance B respects a lease granted on instance A.
+        self.sync_shared_leases(room_id, now).await;
 
         let (actor_kind, stage_reason, guardrail_pause) = {
             let mut rooms = self.rooms.write().await;
@@ -1799,5 +2024,118 @@ mod registry_and_budget_tests {
             "over-budget patch should pause: {:?}",
             res.direct
         );
+    }
+}
+
+#[cfg(test)]
+mod multi_instance_tests {
+    use super::*;
+    use crate::protocol::*;
+    use crate::store::{KvStore, MemoryKv};
+    use serde_json::json;
+
+    fn join(id: &str, kind: ActorKind) -> ClientMessage {
+        ClientMessage::JoinRoom {
+            room_id: "shared-room".into(),
+            actor_id: id.into(),
+            name: id.into(),
+            kind,
+            color: None,
+            token: None,
+            max_actions: None,
+            external_ref: None,
+            tenant_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn two_instances_sharing_kv_enforce_mutual_exclusion_on_leases() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::default());
+        let inst_a = CoordinationEngine::with_store(kv.clone());
+        let inst_b = CoordinationEngine::with_store(kv.clone());
+        let room: RoomId = "shared-room".into();
+        let bot_a: ActorId = "bot-a".into();
+        let bot_b: ActorId = "bot-b".into();
+
+        inst_a.handle_message(&room, &bot_a, join("bot-a", ActorKind::Agent)).await;
+        inst_b.handle_message(&room, &bot_b, join("bot-b", ActorKind::Agent)).await;
+
+        // Instance A claims nodes/hero
+        let d1 = inst_a
+            .handle_message(
+                &room,
+                &bot_a,
+                ClientMessage::ClaimLease {
+                    scope: Scope::new("nodes/hero"),
+                    intent: "rewrite hero".into(),
+                    ttl_ms: 60_000,
+                },
+            )
+            .await;
+        assert!(d1
+            .broadcast
+            .iter()
+            .any(|m| matches!(m, ServerMessage::LeaseGranted { lease } if lease.actor_id == "bot-a")));
+
+        // Instance B tries to claim overlapping descendant scope -> MUST be denied
+        let d2 = inst_b
+            .handle_message(
+                &room,
+                &bot_b,
+                ClientMessage::ClaimLease {
+                    scope: Scope::new("nodes/hero/title"),
+                    intent: "competing edit".into(),
+                    ttl_ms: 60_000,
+                },
+            )
+            .await;
+        assert!(d2.direct.iter().any(|m| matches!(
+            m,
+            ServerMessage::LeaseDenied { reason, held_by, .. }
+            if reason == "scope_already_claimed" && held_by == "bot-a"
+        )));
+
+        // Instance B tries to patch leased scope -> MUST be rejected with conflict
+        let d3 = inst_b
+            .handle_message(
+                &room,
+                &bot_b,
+                ClientMessage::ProposePatch {
+                    patch_id: None,
+                    scope: Scope::new("nodes/hero"),
+                    intent: "sneak write".into(),
+                    base_version: 0,
+                    mode: WriteMode::Direct,
+                    ops: vec![PatchOp::Set {
+                        path: "nodes/hero/text".into(),
+                        value: json!("clobbered"),
+                    }],
+                },
+            )
+            .await;
+        assert!(d3.direct.iter().any(|m| matches!(
+            m,
+            ServerMessage::PatchResult(PatchOutcome::RejectedConflict { .. })
+        )));
+
+        // Disconnect bot-a on instance A -> releases shared lease
+        inst_a.handle_disconnect(&room, &bot_a).await;
+
+        // Now instance B can claim nodes/hero
+        let d4 = inst_b
+            .handle_message(
+                &room,
+                &bot_b,
+                ClientMessage::ClaimLease {
+                    scope: Scope::new("nodes/hero"),
+                    intent: "take over".into(),
+                    ttl_ms: 60_000,
+                },
+            )
+            .await;
+        assert!(d4
+            .broadcast
+            .iter()
+            .any(|m| matches!(m, ServerMessage::LeaseGranted { lease } if lease.actor_id == "bot-b")));
     }
 }

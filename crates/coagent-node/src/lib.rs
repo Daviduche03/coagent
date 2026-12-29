@@ -11,10 +11,13 @@
 //!   `ClientMessage` JSON string for a previously connected `connId`.
 //! - `engine.disconnect(connId)`, `engine.health()`, `engine.shutdown()`.
 
-use coagent::adapters::{AllowAllAuthAdapter, TokenAuthAdapter};
+use async_trait::async_trait;
+use coagent::adapters::{
+    AdapterError, AllowAllAuthAdapter, AuthAdapter, ContextAdapter, ContextEvent, TokenAuthAdapter,
+};
 use coagent::crdt::CrdtStateAdapter;
-use coagent::engine::{CoordinationEngine, EngineDispatch};
-use coagent::protocol::{ActorId, ClientMessage, RoomId, ServerMessage};
+use coagent::engine::CoordinationEngine;
+use coagent::protocol::{ActorId, ActorKind, ClientMessage, RoomId, Scope, ServerMessage};
 use coagent::store::{FileKv, KvContextAdapter, KvStore};
 #[cfg(feature = "postgres")]
 use coagent::store::PostgresKv;
@@ -26,7 +29,8 @@ use napi::{Error, Result, Status};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -55,43 +59,158 @@ pub struct CoagentHealth {
     pub storage: String,
 }
 
+// ───── JS adapter bridge (ContextAdapter + AuthAdapter callbacks) ─────
+
+type PendingMap =
+    Mutex<HashMap<String, oneshot::Sender<std::result::Result<Option<String>, String>>>>;
+
+#[derive(Default)]
+struct JsAdapterBridge {
+    pending: PendingMap,
+    context_tsfn: RwLock<Option<ThreadsafeFunction<String>>>,
+    auth_tsfn: RwLock<Option<ThreadsafeFunction<String>>>,
+}
+
+impl JsAdapterBridge {
+    async fn invoke(
+        &self,
+        tsfn: &ThreadsafeFunction<String>,
+        kind: &str,
+        payload: serde_json::Value,
+    ) -> std::result::Result<Option<String>, String> {
+        let req_id = Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(req_id.clone(), tx);
+
+        let envelope = serde_json::json!({
+            "reqId": req_id,
+            "kind": kind,
+            "payload": payload,
+        })
+        .to_string();
+
+        if tsfn.call(Ok(envelope), ThreadsafeFunctionCallMode::NonBlocking) != Status::Ok {
+            self.pending.lock().await.remove(&req_id);
+            return Err("JS adapter callback unavailable".into());
+        }
+
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("JS adapter call cancelled".into()),
+            Err(_) => {
+                self.pending.lock().await.remove(&req_id);
+                Err(format!("JS adapter call '{kind}' timed out"))
+            }
+        }
+    }
+
+    async fn resolve(&self, req_id: &str, ok: bool, payload: Option<String>) {
+        if let Some(tx) = self.pending.lock().await.remove(req_id) {
+            let res = if ok {
+                Ok(payload)
+            } else {
+                Err(payload.unwrap_or_else(|| "adapter error".into()))
+            };
+            let _ = tx.send(res);
+        }
+    }
+
+    async fn clear(&self) {
+        *self.context_tsfn.write().await = None;
+        *self.auth_tsfn.write().await = None;
+        self.pending.lock().await.clear();
+    }
+}
+
+struct DynamicContextAdapter {
+    fallback: Arc<KvContextAdapter>,
+    bridge: Arc<JsAdapterBridge>,
+}
+
+#[async_trait]
+impl ContextAdapter for DynamicContextAdapter {
+    async fn on_event(&self, event: ContextEvent) -> std::result::Result<(), AdapterError> {
+        let tsfn = self.bridge.context_tsfn.read().await.clone();
+        if let Some(tsfn) = tsfn {
+            let payload =
+                serde_json::to_value(&event).map_err(|e| AdapterError::Storage(e.to_string()))?;
+            self.bridge
+                .invoke(&tsfn, "context.onEvent", payload)
+                .await
+                .map(|_| ())
+                .map_err(AdapterError::Storage)
+        } else {
+            self.fallback.on_event(event).await
+        }
+    }
+
+    async fn get_context(
+        &self,
+        room_id: &RoomId,
+        actor_id: &ActorId,
+        scope: &Scope,
+        intent: &str,
+    ) -> std::result::Result<Option<String>, AdapterError> {
+        let tsfn = self.bridge.context_tsfn.read().await.clone();
+        if let Some(tsfn) = tsfn {
+            let payload = serde_json::json!({
+                "roomId": room_id,
+                "actorId": actor_id,
+                "scope": scope.as_str(),
+                "intent": intent,
+            });
+            self.bridge
+                .invoke(&tsfn, "context.getContext", payload)
+                .await
+                .map_err(AdapterError::Storage)
+        } else {
+            self.fallback
+                .get_context(room_id, actor_id, scope, intent)
+                .await
+        }
+    }
+}
+
+struct DynamicAuthAdapter {
+    fallback: Arc<dyn AuthAdapter>,
+    bridge: Arc<JsAdapterBridge>,
+}
+
+#[async_trait]
+impl AuthAdapter for DynamicAuthAdapter {
+    async fn verify(
+        &self,
+        room_id: &RoomId,
+        actor_id: &ActorId,
+        kind: ActorKind,
+        token: Option<&str>,
+    ) -> std::result::Result<(), AdapterError> {
+        let tsfn = self.bridge.auth_tsfn.read().await.clone();
+        if let Some(tsfn) = tsfn {
+            let payload = serde_json::json!({
+                "roomId": room_id,
+                "actorId": actor_id,
+                "kind": match kind {
+                    ActorKind::Human => "human",
+                    ActorKind::Agent => "agent",
+                },
+                "token": token,
+            });
+            self.bridge
+                .invoke(&tsfn, "auth.verify", payload)
+                .await
+                .map(|_| ())
+                .map_err(AdapterError::Unauthorized)
+        } else {
+            self.fallback.verify(room_id, actor_id, kind, token).await
+        }
+    }
+}
+
 // ───── engine plumbing ─────
 
-type EngineAllowAll =
-    CoordinationEngine<CrdtStateAdapter, KvContextAdapter, AllowAllAuthAdapter>;
-type EngineToken = CoordinationEngine<CrdtStateAdapter, KvContextAdapter, TokenAuthAdapter>;
-
-/// The engine is generic over its auth adapter; the two concrete variants are
-/// kept behind an enum so `CoagentEngine` itself stays monomorphic.
-enum EngineKind {
-    AllowAll(Arc<EngineAllowAll>),
-    Token(Arc<EngineToken>),
-}
-
-impl EngineKind {
-    async fn handle_message(
-        &self,
-        room_id: &RoomId,
-        actor_id: &ActorId,
-        msg: ClientMessage,
-    ) -> EngineDispatch {
-        match self {
-            EngineKind::AllowAll(e) => e.handle_message(room_id, actor_id, msg).await,
-            EngineKind::Token(e) => e.handle_message(room_id, actor_id, msg).await,
-        }
-    }
-
-    async fn handle_disconnect(
-        &self,
-        room_id: &RoomId,
-        actor_id: &ActorId,
-    ) -> EngineDispatch {
-        match self {
-            EngineKind::AllowAll(e) => e.handle_disconnect(room_id, actor_id).await,
-            EngineKind::Token(e) => e.handle_disconnect(room_id, actor_id).await,
-        }
-    }
-}
+type NativeEngine =
+    CoordinationEngine<CrdtStateAdapter, DynamicContextAdapter, DynamicAuthAdapter>;
 
 /// Redis bus connection type, or a unit placeholder in builds without the
 /// `redis` feature so the [`Inner`] struct shape stays uniform.
@@ -111,7 +230,8 @@ struct ConnState {
 
 #[allow(dead_code)] // instance_id/bus_conn are only read in `redis` builds
 struct Inner {
-    engine: EngineKind,
+    engine: Arc<NativeEngine>,
+    adapters: Arc<JsAdapterBridge>,
     storage_kind: String,
     connections: Mutex<HashMap<String, ConnState>>,
     channels: RwLock<HashMap<RoomId, broadcast::Sender<ServerMessage>>>,
@@ -373,36 +493,29 @@ impl CoagentEngine {
             .await
             .map_err(js_error)?;
 
-        let engine = match token {
-            Some(secret) => {
-                let engine = CoordinationEngine::new(
-                    Arc::new(CrdtStateAdapter::with_store(kv.clone())),
-                    Arc::new(KvContextAdapter::new(kv.clone())),
-                    Arc::new(TokenAuthAdapter::new(secret)),
-                )
-                .with_kv(kv.clone());
-                let engine = if ceiling > 0 {
-                    engine.with_agent_action_ceiling(ceiling)
-                } else {
-                    engine
-                };
-                EngineKind::Token(Arc::new(engine))
-            }
-            None => {
-                let engine = CoordinationEngine::new(
-                    Arc::new(CrdtStateAdapter::with_store(kv.clone())),
-                    Arc::new(KvContextAdapter::new(kv.clone())),
-                    Arc::new(AllowAllAuthAdapter),
-                )
-                .with_kv(kv.clone());
-                let engine = if ceiling > 0 {
-                    engine.with_agent_action_ceiling(ceiling)
-                } else {
-                    engine
-                };
-                EngineKind::AllowAll(Arc::new(engine))
-            }
+        let adapters = Arc::new(JsAdapterBridge::default());
+        let fallback_auth: Arc<dyn AuthAdapter> = match token {
+            Some(secret) => Arc::new(TokenAuthAdapter::new(secret)),
+            None => Arc::new(AllowAllAuthAdapter),
         };
+        let engine = CoordinationEngine::new(
+            Arc::new(CrdtStateAdapter::with_store(kv.clone())),
+            Arc::new(DynamicContextAdapter {
+                fallback: Arc::new(KvContextAdapter::new(kv.clone())),
+                bridge: adapters.clone(),
+            }),
+            Arc::new(DynamicAuthAdapter {
+                fallback: fallback_auth,
+                bridge: adapters.clone(),
+            }),
+        )
+        .with_kv(kv.clone());
+        let engine = if ceiling > 0 {
+            engine.with_agent_action_ceiling(ceiling)
+        } else {
+            engine
+        };
+        let engine = Arc::new(engine);
 
         // Optional Redis pub/sub bus. Like the standalone server, a bus that
         // cannot connect degrades to single-instance delivery with a warning
@@ -431,6 +544,7 @@ impl CoagentEngine {
 
         let inner = Arc::new(Inner {
             engine,
+            adapters,
             storage_kind: storage_kind.to_string(),
             connections: Mutex::new(HashMap::new()),
             channels: RwLock::new(HashMap::new()),
@@ -660,6 +774,38 @@ impl CoagentEngine {
         }
     }
 
+    /// Plug in a JS `ContextAdapter` handler (e.g. Supermemory, Mem0, custom RAG).
+    /// Each call receives a JSON envelope `{ reqId, kind: "context.onEvent" | "context.getContext", payload }`
+    /// and must finish by calling `resolveAdapterCall(reqId, ok, resultOrError)`.
+    #[napi(ts_args_type = "handler: (err: Error | null, requestJson: string) => void")]
+    pub async fn set_context_adapter(&self, handler: ThreadsafeFunction<String>) -> Result<()> {
+        self.inner.ensure_open()?;
+        *self.inner.adapters.context_tsfn.write().await = Some(handler);
+        Ok(())
+    }
+
+    /// Plug in a JS `AuthAdapter` handler for `join_room` verification (JWT, RBAC, etc.).
+    /// Each call receives `{ reqId, kind: "auth.verify", payload: { roomId, actorId, kind, token } }`
+    /// and must finish by calling `resolveAdapterCall(reqId, ok, errorMessage)`.
+    #[napi(ts_args_type = "handler: (err: Error | null, requestJson: string) => void")]
+    pub async fn set_auth_adapter(&self, handler: ThreadsafeFunction<String>) -> Result<()> {
+        self.inner.ensure_open()?;
+        *self.inner.adapters.auth_tsfn.write().await = Some(handler);
+        Ok(())
+    }
+
+    /// Complete a pending JS adapter invocation initiated by `setContextAdapter` or `setAuthAdapter`.
+    #[napi]
+    pub async fn resolve_adapter_call(
+        &self,
+        req_id: String,
+        ok: bool,
+        payload: Option<String>,
+    ) -> Result<()> {
+        self.inner.adapters.resolve(&req_id, ok, payload).await;
+        Ok(())
+    }
+
     /// Disconnect every active connection (with the usual per-room cleanup
     /// broadcasts), abort all background tasks, and refuse further
     /// `connect`/`handleMessage` calls. Idempotent; safe to call more than
@@ -692,6 +838,7 @@ impl CoagentEngine {
         if let Some(handle) = self.inner.bus_task.lock().await.take() {
             handle.abort();
         }
+        self.inner.adapters.clear().await;
         self.inner.channels.write().await.clear();
         Ok(())
     }

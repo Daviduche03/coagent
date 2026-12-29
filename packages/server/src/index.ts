@@ -11,6 +11,41 @@ import {
 
 export type { CoagentConfig, CoagentHealth };
 
+export interface ContextEvent {
+  room_id: string;
+  actor_id: string;
+  scope: string;
+  kind: string;
+  summary: string;
+  timestamp_ms: number;
+}
+
+/**
+ * Bring-Your-Own-Context / Memory adapter for Node/TS hosts (Supermemory, Mem0, Zep, RAG).
+ */
+export interface CoagentContextAdapter {
+  onEvent(event: ContextEvent): void | Promise<void>;
+  getContext(params: {
+    roomId: string;
+    actorId: string;
+    scope: string;
+    intent: string;
+  }): string | null | undefined | Promise<string | null | undefined>;
+}
+
+/**
+ * Bring-Your-Own-Auth adapter evaluated on every `join_room` command (JWT, RBAC, etc.).
+ * Return `false` or throw an Error to reject the join with `unauthorized`.
+ */
+export interface CoagentAuthAdapter {
+  verify(params: {
+    roomId: string;
+    actorId: string;
+    kind: 'human' | 'agent';
+    token?: string;
+  }): boolean | void | Promise<boolean | void>;
+}
+
 export interface AttachCoagentOptions {
   /** Upgrade path to intercept. Default `'/ws'`. All other upgrade paths are left untouched. */
   path?: string;
@@ -24,6 +59,10 @@ export interface AttachCoagentOptions {
    * rejects the upgrade with `401 Unauthorized` without upgrading.
    */
   auth?: (req: IncomingMessage) => boolean | Promise<boolean>;
+  /** Optional pluggable context/memory adapter (Supermemory, Mem0, custom RAG). */
+  contextAdapter?: CoagentContextAdapter;
+  /** Optional pluggable per-room `join_room` auth adapter (JWT, RBAC, etc.). */
+  authAdapter?: CoagentAuthAdapter;
   verbose?: boolean;
 }
 
@@ -159,6 +198,8 @@ export interface CreateCoagentServerOptions {
   token?: string;
   maxAgentActions?: number;
   auth?: (req: IncomingMessage) => boolean | Promise<boolean>;
+  contextAdapter?: CoagentContextAdapter;
+  authAdapter?: CoagentAuthAdapter;
   verbose?: boolean;
 }
 
@@ -231,6 +272,84 @@ export async function attachCoagent(
   // Create the engine before touching the server so a storage failure
   // leaves the host server completely untouched.
   const engine = await CoagentEngine.create(config);
+
+  if (options.contextAdapter) {
+    const adapter = options.contextAdapter;
+    await engine.setContextAdapter((err, raw) => {
+      if (err) return;
+      void (async () => {
+        const req = JSON.parse(raw) as {
+          reqId: string;
+          kind: string;
+          payload: Record<string, unknown>;
+        };
+        try {
+          if (req.kind === 'context.onEvent') {
+            await adapter.onEvent(req.payload as unknown as ContextEvent);
+            await engine.resolveAdapterCall(req.reqId, true, undefined);
+          } else if (req.kind === 'context.getContext') {
+            const result = await adapter.getContext(
+              req.payload as {
+                roomId: string;
+                actorId: string;
+                scope: string;
+                intent: string;
+              },
+            );
+            await engine.resolveAdapterCall(req.reqId, true, result ?? undefined);
+          } else {
+            await engine.resolveAdapterCall(req.reqId, false, `unknown context op: ${req.kind}`);
+          }
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          await engine.resolveAdapterCall(req.reqId, false, msg).catch(() => undefined);
+        }
+      })();
+    });
+  }
+
+  if (options.authAdapter) {
+    const adapter = options.authAdapter;
+    await engine.setAuthAdapter((err, raw) => {
+      if (err) return;
+      void (async () => {
+        const req = JSON.parse(raw) as {
+          reqId: string;
+          kind: string;
+          payload: {
+            roomId: string;
+            actorId: string;
+            kind: 'human' | 'agent';
+            token?: string | null;
+          };
+        };
+        try {
+          const params: {
+            roomId: string;
+            actorId: string;
+            kind: 'human' | 'agent';
+            token?: string;
+          } = {
+            roomId: req.payload.roomId,
+            actorId: req.payload.actorId,
+            kind: req.payload.kind,
+          };
+          if (typeof req.payload.token === 'string') {
+            params.token = req.payload.token;
+          }
+          const allowed = await adapter.verify(params);
+          if (allowed === false) {
+            await engine.resolveAdapterCall(req.reqId, false, 'unauthorized');
+          } else {
+            await engine.resolveAdapterCall(req.reqId, true, undefined);
+          }
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          await engine.resolveAdapterCall(req.reqId, false, msg).catch(() => undefined);
+        }
+      })();
+    });
+  }
 
   const wss = new WebSocketServer({ noServer: true });
   wss.on('error', (err) => log('wss error', err.message));
@@ -526,6 +645,8 @@ export async function createCoagentServer(
     if (opts.token !== undefined) attachOptions.token = opts.token;
     if (opts.maxAgentActions !== undefined) attachOptions.maxAgentActions = opts.maxAgentActions;
     if (opts.auth !== undefined) attachOptions.auth = opts.auth;
+    if (opts.contextAdapter !== undefined) attachOptions.contextAdapter = opts.contextAdapter;
+    if (opts.authAdapter !== undefined) attachOptions.authAdapter = opts.authAdapter;
     attachment = await attachCoagent(server, attachOptions);
   } catch (err) {
     await new Promise<void>((resolve) => {

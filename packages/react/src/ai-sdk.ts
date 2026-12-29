@@ -215,8 +215,10 @@ export function createCoagentChatTransport(
 }
 
 /**
- * `useChat` pre-wired to the CoAgent `POST /api/chat` endpoint so React
- * apps drive the realtime CoAgent room through the Vercel AI SDK.
+ * `useChat` pre-wired to a CoAgent-backed `POST /api/chat` SSE endpoint.
+ * Use this when integrating with an existing HTTP AI SDK route handler;
+ * for pure-WebSocket streaming over the room connection, use
+ * `createCoagentWsChatTransport`.
  */
 export function useCoagentChat(opts: UseCoagentChatOptions = {}) {
   const { url, headers, onChunk, id } = opts;
@@ -225,6 +227,93 @@ export function useCoagentChat(opts: UseCoagentChatOptions = {}) {
     [url, headers, onChunk],
   );
   return useChat<UIMessage>({ id, transport });
+}
+
+export interface CoagentWsChatTransportOptions {
+  /** Trigger the agent(s) on your room (e.g. over WebSocket or local transport) given the user's messages. */
+  onSend: (messages: UIMessage[]) => void | Promise<void>;
+  /** Subscribe to a `CoAgentClient` store to observe live `AgentStream` updates over WebSocket. */
+  subscribe: (listener: () => void) => () => void;
+  /** Read the current `streams` array from the `CoAgentClient` snapshot. */
+  getStreams: () => ReadonlyArray<{
+    stream_id: string;
+    status: "streaming" | "completed" | "cancelled" | "failed";
+    content: string;
+  }>;
+  /** Optional filter to bind the chat bubble to a specific stream or agent. */
+  matchStream?: (streamId: string) => boolean;
+}
+
+/**
+ * Pure-WebSocket `ChatTransport` for Vercel AI SDK `useChat`: streams text deltas
+ * directly from CoAgent's WebSocket `AgentStream` frames instead of opening a
+ * second SSE connection.
+ */
+export function createCoagentWsChatTransport(
+  opts: CoagentWsChatTransportOptions,
+): ChatTransport<UIMessage> {
+  return {
+    async sendMessages({ messages, abortSignal }) {
+      const seenIds = new Set(opts.getStreams().map((s) => s.stream_id));
+      const emittedLen = new Map<string, number>();
+      const transform = new TransformStream<UIMessageChunk, UIMessageChunk>();
+      const writer = transform.writable.getWriter();
+      let activeStreamId: string | null = null;
+      let finished = false;
+
+      const close = () => {
+        if (finished) return;
+        finished = true;
+        unsub();
+        if (activeStreamId) {
+          void writer.write({ type: "text-end", id: activeStreamId });
+        }
+        void writer.close().catch(() => undefined);
+      };
+
+      const check = () => {
+        if (finished) return;
+        const streams = opts.getStreams();
+        for (const s of streams) {
+          if (seenIds.has(s.stream_id)) continue;
+          if (opts.matchStream && !opts.matchStream(s.stream_id)) continue;
+          if (!activeStreamId) {
+            activeStreamId = s.stream_id;
+            void writer.write({ type: "text-start", id: s.stream_id });
+          }
+          if (s.stream_id !== activeStreamId) continue;
+          const prev = emittedLen.get(s.stream_id) ?? 0;
+          if (s.content.length > prev) {
+            const delta = s.content.slice(prev);
+            emittedLen.set(s.stream_id, s.content.length);
+            void writer.write({ type: "text-delta", id: s.stream_id, delta });
+          }
+          if (s.status !== "streaming") {
+            close();
+            return;
+          }
+        }
+      };
+
+      const unsub = opts.subscribe(check);
+      abortSignal?.addEventListener("abort", close, { once: true });
+
+      try {
+        await opts.onSend(messages);
+        check();
+      } catch (err) {
+        finished = true;
+        unsub();
+        await writer.abort(err).catch(() => undefined);
+      }
+
+      return transform.readable;
+    },
+
+    async reconnectToStream() {
+      return null;
+    },
+  };
 }
 
 export type CoagentChat = ReturnType<typeof useCoagentChat>;

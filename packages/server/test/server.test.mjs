@@ -404,3 +404,68 @@ test('createLocalTransport: in-memory agent talks directly to engine and broadca
     await rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test('pluggable JS authAdapter and contextAdapter work end-to-end', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'coagent-adapters-'));
+  const events = [];
+  const handle = await createCoagentServer({
+    port: 0,
+    dataDir,
+    authAdapter: {
+      async verify({ actorId, token }) {
+        return token === `ok:${actorId}`;
+      },
+    },
+    contextAdapter: {
+      async onEvent(event) {
+        events.push(event);
+      },
+      async getContext({ scope, intent }) {
+        return `memory(${scope}): ${intent} [events=${events.length}]`;
+      },
+    },
+  });
+
+  const clients = [];
+  try {
+    // 1. Bad token is rejected by JS authAdapter
+    const bad = makeClient(handle.wsUrl);
+    clients.push(bad);
+    bad.ws.once('open', () =>
+      bad.send({ ...joinRoom('adapt-room', 'eve', 'Eve', 'agent'), token: 'wrong' }),
+    );
+    const errMsg = await bad.waitFor((m) => m.type === 'error', 'unauthorized error');
+    assert.equal(errMsg.code, 'unauthorized');
+
+    // 2. Valid token joins, commits a patch (triggering onEvent), and queries getContext
+    const good = makeClient(handle.wsUrl);
+    clients.push(good);
+    good.ws.once('open', () =>
+      good.send({ ...joinRoom('adapt-room', 'bot-1', 'Bot 1', 'agent'), token: 'ok:bot-1' }),
+    );
+    await good.waitFor((m) => m.type === 'room_snapshot', 'valid token joins');
+
+    good.send({
+      type: 'propose_patch',
+      scope: 'nodes/hero',
+      intent: 'polish copy',
+      base_version: 0,
+      mode: 'direct',
+      ops: [{ op: 'set', path: 'nodes/hero/text', value: 'Hello' }],
+    });
+    await good.waitFor((m) => m.type === 'state_updated', 'patch committed');
+    assert.ok(events.some((e) => e.kind === 'patch_committed' && e.scope === 'nodes/hero'));
+
+    good.send({
+      type: 'request_context',
+      scope: 'nodes/hero',
+      intent: 'next step',
+    });
+    const ctx = await good.waitFor((m) => m.type === 'context_result', 'context_result');
+    assert.match(ctx.context, /^memory\(nodes\/hero\): next step \[events=\d+\]$/);
+  } finally {
+    for (const client of clients) client.terminate();
+    await handle.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
