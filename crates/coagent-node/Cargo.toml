@@ -1,0 +1,29 @@
+[package]
+name = "coagent-native"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["redis"]
+# Forward to the `coagent` crate's storage features.
+postgres = ["coagent/postgres"]
+redis = ["dep:redis", "coagent/redis"]
+
+[dependencies]
+coagent = { path = "../coagent", default-features = true }
+napi = { version = "2", features = ["napi8", "tokio_rt", "serde-json"] }
+napi-derive = "2"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+tracing = "0.1"
+futures-util = "0.3"
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager"], optional = true }
+
+[build-dependencies]
+napi-build = "2"

@@ -1,0 +1,287 @@
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 13px;
+  color: #111;
+  background: #fff;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+.app {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+}
+
+/* Topbar */
+.topbar {
+  height: 44px;
+  flex: 0 0 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  border-bottom: 1px solid #e3e3e3;
+  background: #fff;
+}
+
+.topbar-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #555;
+}
+
+/* Layout below topbar */
+.content {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.sheet-main {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  padding: 16px;
+  background: #fff;
+}
+
+.sidebar {
+  width: 360px;
+  flex: 0 0 360px;
+  border-left: 1px solid #e3e3e3;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: #fff;
+  font-size: 13px;
+}
+
+.section {
+  padding: 10px 12px;
+  border-bottom: 1px solid #eeeeee;
+}
+
+.section-title {
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.muted {
+  color: #777;
+  font-size: 12px;
+}
+
+/* Spreadsheet */
+.sheet-table {
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.sheet-table th,
+.sheet-table td {
+  border: 1px solid #d9d9d9;
+  padding: 6px 8px;
+  font-weight: 400;
+  background: #fff;
+}
+
+.sheet-table thead th,
+.sheet-table tbody th {
+  background: #fafafa;
+  color: #888;
+  text-align: center;
+  font-weight: 400;
+  width: 36px;
+  padding: 4px 6px;
+}
+
+.sheet-table thead th {
+  width: 104px;
+}
+
+.sheet-table thead th.row-header {
+  width: 36px;
+}
+
+.sheet-table tr.header-row td,
+.sheet-table tr.header-row th {
+  background: #f3f3f3;
+  font-weight: 600;
+}
+
+.sheet-table td.selected {
+  outline: 2px solid #2563eb;
+  outline-offset: -2px;
+}
+
+.cell-input {
+  border: none;
+  background: transparent;
+  width: 100%;
+  padding: 0;
+  margin: 0;
+  outline: none;
+  color: inherit;
+}
+
+.cell-input.numeric {
+  text-align: right;
+}
+
+.cell-input.string {
+  text-align: left;
+}
+
+/* Agents */
+.agent-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 0;
+  font-size: 13px;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 8px;
+  background: #bbb;
+}
+
+.dot.connected,
+.dot.working {
+  background: #1a9e4b;
+}
+
+.dot.paused {
+  background: #d97706;
+}
+
+.agent-status {
+  color: #888;
+  font-size: 12px;
+  margin-left: auto;
+}
+
+/* Proposals */
+.proposal {
+  border: 1px solid #e3e3e3;
+  padding: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.proposal-intent {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.proposal-meta {
+  color: #666;
+  margin-top: 3px;
+  word-break: break-word;
+}
+
+.proposal-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.btn {
+  border: 1px solid #cccccc;
+  background: #fff;
+  color: #111;
+  padding: 4px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.btn-primary {
+  background: #111;
+  border-color: #111;
+  color: #fff;
+}
+
+/* Chat */
+.chat-section {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-bottom: none;
+}
+
+.chat-messages {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 80px;
+  padding-bottom: 8px;
+}
+
+.msg {
+  max-width: 88%;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.4;
+}
+
+.msg.user {
+  align-self: flex-end;
+  text-align: right;
+}
+
+.msg.assistant {
+  align-self: flex-start;
+  text-align: left;
+}
+
+.chat-form {
+  display: flex;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid #eeeeee;
+}
+
+.chat-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid #cccccc;
+  padding: 6px 8px;
+  background: #fff;
+  color: #111;
+  outline: none;
+}

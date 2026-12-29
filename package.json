@@ -2,8 +2,18 @@
   "name": "coagent-repo",
   "private": true,
   "scripts": {
-    "server": "cargo run --bin coagent-server",
-    "demo": "pnpm --filter coagent-demo dev",
-    "agents": "node demo/agents.mjs"
+    "build:native": "pnpm --filter @coagent/native build",
+    "build:react": "pnpm --filter @coagent/react build",
+    "build:server": "pnpm --filter @coagent/server build",
+    "build:excel": "pnpm --filter excel-demo build",
+    "build:excel:server": "pnpm --filter excel-demo build:server",
+    "build": "pnpm run build:react && pnpm run build:server && pnpm run build:excel && pnpm run build:excel:server",
+    "test": "pnpm --filter @coagent/server test",
+    "test:server": "pnpm --filter @coagent/server test",
+    "typecheck:excel": "pnpm --filter excel-demo typecheck",
+    "dev:excel": "pnpm --filter excel-demo dev",
+    "start:excel:server": "pnpm --filter excel-demo start:server",
+    "server": "pnpm --filter @coagent/server start",
+    "server:rust": "cargo run --bin coagent-server"
   }
 }

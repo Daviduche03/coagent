@@ -1,3 +1,12 @@
 packages:
-  - react
-  - demo
+  - crates/coagent-node
+  - packages/*
+  - examples/*
+allowBuilds:
+  esbuild: true
+minimumReleaseAgeExclude:
+  - '@ai-sdk/anthropic@4.0.129'
+  - '@ai-sdk/gateway@4.0.181'
+  - '@ai-sdk/openai@4.0.145'
+  - '@ai-sdk/react@4.0.217'
+  - ai@7.1.21

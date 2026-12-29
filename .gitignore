@@ -1,6 +1,9 @@
 /target
 node_modules/
 dist/
+dist-server/
+*.node
+recordings/
 *.tsbuildinfo
 .DS_Store
 .coagent-data/
